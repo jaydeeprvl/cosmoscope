@@ -1,0 +1,42 @@
+# A workload is the list of traversals your application actually issues.
+#
+# The analysis is only as good as this file. A profile of queries nobody runs will
+# recommend a partition key nobody benefits from, so populate it from real application
+# code or from CDBGremlinRequests in Log Analytics rather than from what looks typical.
+#
+#   cosmoscope profile -w workloads/example.yaml -n 5
+#
+# cosmoscope appends .executionProfile() itself — do not add it here.
+
+name: example
+
+queries:
+  # A point read on the partition key. This is the shape everything else should aspire
+  # to: fanout 1, single-digit RU. Keep one in the workload as a control.
+  - name: user-by-id
+    gremlin: "g.V().has('user', 'id', 'user-00001')"
+    callsPerDay: 2000000
+
+  # A lookup by a non-partition-key property. Cosmos must ask every partition, so the
+  # fan-out here equals the physical partition count and grows as the container splits.
+  - name: user-by-email
+    gremlin: "g.V().hasLabel('user').has('email', 'someone@example.test')"
+    callsPerDay: 400000
+
+  # A one-hop traversal. Its cost depends entirely on whether the edges it follows stay
+  # inside one partition — this is the query the locality analysis is predicting.
+  - name: groups-for-user
+    gremlin: "g.V().has('user', 'id', 'user-00001').out('member_of').valueMap()"
+    callsPerDay: 900000
+
+  # Two hops. Fan-out compounds: each partition reached in hop one is re-fanned in hop
+  # two, which is why multi-hop traversals dominate the bill on a badly keyed graph.
+  - name: peers-of-user
+    gremlin: "g.V().has('user', 'id', 'user-00001').out('member_of').in('member_of').dedup().limit(50)"
+    callsPerDay: 120000
+
+  # An unbounded label scan. Almost always the single most expensive entry in a
+  # workload; included so the report can show what it costs relative to the rest.
+  - name: count-users-in-tenant
+    gremlin: "g.V().hasLabel('user').has('tenantId', 'acme').count()"
+    callsPerDay: 5000

@@ -1,0 +1,5 @@
+bin/
+.env
+*.json
+!workloads/*.json
+.DS_Store
