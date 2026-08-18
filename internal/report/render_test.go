@@ -19,6 +19,16 @@ func fullBundle() *analyze.Bundle {
 			Database: "graphdb", Container: "identity",
 			PartitionKeyPaths: []string{"/id"}, PartitionKeyProperty: "id",
 			AutoscaleMaxRU: &auto,
+			IndexedPaths:   []string{"/*"},
+			ExcludedPaths:  []string{`/"_etag"/?`},
+			IndexingMode:   "Consistent",
+			IndexingAutomatic: func() *bool {
+				b := true
+				return &b
+			}(),
+			CompositeIndexes: [][]cosmosql.CompositePath{
+				{{Path: "/tenantId", Order: "ascending"}, {Path: "/createdAt", Order: "descending"}},
+			},
 		},
 		Skew: &analyze.SkewReport{
 			PartitionKeyPath: "/id",
@@ -63,6 +73,11 @@ func fullBundle() *analyze.Bundle {
 			},
 		},
 	}
+	// Indexing advice is derived by Analyze() from Facts/Candidates/Workload, so feed
+	// those the raw material it needs rather than constructing IndexAdvice by hand —
+	// this also exercises BuildIndexAdvice end to end.
+	b.Candidates.ShadowProps = []analyze.ShadowProp{{Base: "email", Shadow: "email_lc", Count: 42}}
+	b.Workload.Queries[1].Gremlin = "g.V().has('itemid', 'acme|1').hasLabel('user').out('peer')"
 	b.Analyze()
 	return b
 }
@@ -76,13 +91,21 @@ func TestTextRendersEverySection(t *testing.T) {
 
 	for _, want := range []string{
 		"Container", "Partition distribution", "Graph shape and edge locality",
-		"Query profile", "Partition key candidates", "Findings", "Migration projection",
+		"Query profile", "Partition key candidates", "Indexing policy advice",
+		"Findings", "Migration projection",
 		"autoscale, max 40000 RU/s",
-		"tenantId",      // the recommended key must appear
-		"peers-of-user", // the expensive query must appear
-		"broken",        // a failed query must not be silently dropped
-		"rejected",      // a disqualified candidate must say so
-		"GetEdges",      // the plan of the worst query must be shown
+		"Indexing mode",     // new indexing-policy facts must render
+		"Consistent",        // the indexing mode value itself
+		"Composite indexes", // composite index count
+		"covers every path", // note for an unpruned "/*" indexing policy
+		"tenantId",          // the recommended key must appear
+		"peers-of-user",     // the expensive query must appear
+		"broken",            // a failed query must not be silently dropped
+		"rejected",          // a disqualified candidate must say so
+		"GetEdges",          // the plan of the worst query must be shown
+		"email_lc",          // shadow property must appear in the indexing advice table
+		"itemid, label",     // workload properties extracted from the Gremlin text
+		"recommendedPolicy", // pointer to the JSON bundle's ready-to-apply policy
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered report is missing %q\n---\n%s", want, out)
@@ -106,7 +129,7 @@ func TestJSONRoundTrips(t *testing.T) {
 	if err := json.Unmarshal(buf.Bytes(), &back); err != nil {
 		t.Fatalf("emitted JSON does not parse: %v", err)
 	}
-	for _, key := range []string{"container", "skew", "topology", "candidates", "workload", "findings", "projection"} {
+	for _, key := range []string{"container", "skew", "topology", "candidates", "workload", "indexAdvice", "findings", "projection"} {
 		if _, ok := back[key]; !ok {
 			t.Errorf("JSON output is missing the %q key", key)
 		}
@@ -119,5 +142,47 @@ func TestJSONRoundTrips(t *testing.T) {
 	first, _ := findings[0].(map[string]any)
 	if sev, ok := first["severity"].(string); !ok || sev == "" {
 		t.Errorf("severity = %v, want a string label", first["severity"])
+	}
+}
+
+// A bundle written by report.JSON must decode back into analyze.Bundle: that is what
+// the offline verify command needs, and it is only possible because Severity now has an
+// UnmarshalJSON matching its MarshalJSON labels.
+func TestJSONDecodesBackIntoBundle(t *testing.T) {
+	want := fullBundle()
+	var buf bytes.Buffer
+	if err := JSON(&buf, want); err != nil {
+		t.Fatalf("JSON: %v", err)
+	}
+
+	var got analyze.Bundle
+	if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+		t.Fatalf("decoding report.JSON output back into analyze.Bundle: %v", err)
+	}
+
+	if len(got.Findings) != len(want.Findings) {
+		t.Fatalf("decoded %d findings, want %d", len(got.Findings), len(want.Findings))
+	}
+	for i, f := range want.Findings {
+		if got.Findings[i].Severity != f.Severity {
+			t.Errorf("finding %d (%s): severity decoded as %v, want %v",
+				i, f.ID, got.Findings[i].Severity, f.Severity)
+		}
+	}
+	if got.Facts == nil || got.Facts.Container != want.Facts.Container {
+		t.Errorf("Facts did not round-trip: got %+v", got.Facts)
+	}
+	if got.Candidates == nil || len(got.Candidates.Candidates) != len(want.Candidates.Candidates) {
+		t.Errorf("Candidates did not round-trip: got %+v", got.Candidates)
+	}
+	if got.IndexAdvice == nil {
+		t.Fatal("IndexAdvice did not round-trip")
+	}
+	if len(got.IndexAdvice.ShadowProps) != len(want.IndexAdvice.ShadowProps) {
+		t.Errorf("IndexAdvice.ShadowProps did not round-trip: got %+v, want %+v",
+			got.IndexAdvice.ShadowProps, want.IndexAdvice.ShadowProps)
+	}
+	if len(got.IndexAdvice.Recommended) == 0 {
+		t.Error("IndexAdvice.Recommended (json.RawMessage) did not round-trip")
 	}
 }

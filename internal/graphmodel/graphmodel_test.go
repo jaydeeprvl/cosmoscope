@@ -125,6 +125,26 @@ func TestEdgeSinkPartition(t *testing.T) {
 	}
 }
 
+func TestCompositeKeyValue(t *testing.T) {
+	vals := map[string]string{"tenantId": "acme", "region": "emea"}
+
+	if v, ok := CompositeKeyValue([]string{"tenantId", "region"}, vals); !ok || v != "acme|emea" {
+		t.Errorf("CompositeKeyValue(pair) = %q/%v, want acme|emea/true", v, ok)
+	}
+	if v, ok := CompositeKeyValue([]string{"tenantId"}, vals); !ok || v != "acme" {
+		t.Errorf("CompositeKeyValue(single) = %q/%v, want acme/true", v, ok)
+	}
+	if _, ok := CompositeKeyValue([]string{"tenantId", "missing"}, vals); ok {
+		t.Error("CompositeKeyValue with a missing component reported ok")
+	}
+	if v, ok := CompositeKeyValue(nil, vals); !ok || v != "" {
+		t.Errorf("CompositeKeyValue(empty components) = %q/%v, want \"\"/true", v, ok)
+	}
+	if _, ok := CompositeKeyValue([]string{"tenantId"}, nil); ok {
+		t.Error("CompositeKeyValue against a nil value map reported ok")
+	}
+}
+
 func TestIsSystemProp(t *testing.T) {
 	for _, name := range []string{"id", "label", "_isEdge", "_sinkPartition", "_ts", "_anything"} {
 		if !IsSystemProp(name) {

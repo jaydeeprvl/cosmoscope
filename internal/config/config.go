@@ -79,3 +79,47 @@ func (c *Config) SQLURL() string {
 func (c *Config) GremlinUsername() string {
 	return fmt.Sprintf("/dbs/%s/colls/%s", c.Database, c.Graph)
 }
+
+// LoadDest reads a migration destination's connection settings from the environment
+// (COSMOS_TO_ACCOUNT/KEY/DATABASE/GRAPH/SQL_ENDPOINT), falling back field-by-field to
+// src for whatever is not set. This lets an operator point -to-* flags only at what
+// differs from the source (commonly just the account and key) without repeating the
+// rest. src is read, never mutated.
+func LoadDest(src *Config) *Config {
+	d := &Config{
+		Account:     os.Getenv("COSMOS_TO_ACCOUNT"),
+		Key:         os.Getenv("COSMOS_TO_KEY"),
+		Database:    os.Getenv("COSMOS_TO_DATABASE"),
+		Graph:       os.Getenv("COSMOS_TO_GRAPH"),
+		SQLEndpoint: os.Getenv("COSMOS_TO_SQL_ENDPOINT"),
+	}
+	if src == nil {
+		return d
+	}
+	if d.Account == "" {
+		d.Account = src.Account
+	}
+	if d.Key == "" {
+		d.Key = src.Key
+	}
+	if d.Database == "" {
+		d.Database = src.Database
+	}
+	if d.Graph == "" {
+		d.Graph = src.Graph
+	}
+	if d.SQLEndpoint == "" {
+		d.SQLEndpoint = src.SQLEndpoint
+	}
+	return d
+}
+
+// SameContainer reports whether c and o resolve to the same physical container: same
+// SQL endpoint, database, and graph. A migration must hard-refuse when this is true —
+// copying a container into itself is never the intended operation.
+func (c *Config) SameContainer(o *Config) bool {
+	if c == nil || o == nil {
+		return false
+	}
+	return c.SQLURL() == o.SQLURL() && c.Database == o.Database && c.Graph == o.Graph
+}

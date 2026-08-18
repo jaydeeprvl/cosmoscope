@@ -1,8 +1,10 @@
 package analyze
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/jaydeeprvl/cosmoscope/internal/cosmosql"
 )
@@ -35,6 +37,37 @@ func (s Severity) String() string {
 
 func (s Severity) MarshalJSON() ([]byte, error) { return []byte(`"` + s.String() + `"`), nil }
 
+// UnmarshalJSON accepts the label strings MarshalJSON emits, case-insensitively, and
+// also bare integers (forward compat with any encoder that skips the custom marshaler).
+// This is what lets a bundle written by report.JSON be read back by the offline verify
+// command; without it, Findings could be produced but never re-decoded.
+func (s *Severity) UnmarshalJSON(b []byte) error {
+	var n int
+	if err := json.Unmarshal(b, &n); err == nil {
+		*s = Severity(n)
+		return nil
+	}
+	var str string
+	if err := json.Unmarshal(b, &str); err != nil {
+		return fmt.Errorf("severity: %w", err)
+	}
+	switch strings.ToUpper(str) {
+	case "CRITICAL":
+		*s = Critical
+	case "HIGH":
+		*s = High
+	case "MEDIUM":
+		*s = Medium
+	case "LOW":
+		*s = Low
+	case "INFO":
+		*s = Info
+	default:
+		return fmt.Errorf("severity: unknown value %q", str)
+	}
+	return nil
+}
+
 // Finding is one diagnosed problem with the evidence behind it.
 type Finding struct {
 	ID       string         `json:"id"`
@@ -52,6 +85,10 @@ type Bundle struct {
 	Topology   *TopologyReport          `json:"topology,omitempty"`
 	Candidates *CandidateReport         `json:"candidates,omitempty"`
 	Workload   *WorkloadReport          `json:"workload,omitempty"`
+
+	// IndexAdvice is the indexing-policy read of the container: whether it indexes
+	// everything, what the workload actually queries, and a ready-to-apply policy.
+	IndexAdvice *IndexAdvice `json:"indexAdvice,omitempty"`
 
 	Findings   []Finding    `json:"findings"`
 	Projection *Projection  `json:"projection,omitempty"`
@@ -113,6 +150,9 @@ func (b *Bundle) Analyze() {
 	if b.Pricing.HoursPerMonth == 0 {
 		b.Pricing = DefaultPricing()
 	}
+	if b.Facts != nil {
+		b.IndexAdvice = BuildIndexAdvice(b.Facts, b.Candidates, b.Workload)
+	}
 
 	b.ruleEdgeLocality()
 	b.rulePartitionSkew()
@@ -122,6 +162,8 @@ func (b *Bundle) Analyze() {
 	b.ruleThrottling()
 	b.ruleCapacity()
 	b.ruleBetterKey()
+	b.ruleIndexEverything()
+	b.ruleShadowProps()
 
 	sort.SliceStable(b.Findings, func(i, j int) bool {
 		return b.Findings[i].Severity > b.Findings[j].Severity
@@ -466,6 +508,85 @@ func (b *Bundle) ruleBetterKey() {
 			"candidateTopShare":    best.Values.TopShare,
 			"derived":              best.Derived,
 			"resolvedEdgeSample":   c.ResolvedEdges,
+		},
+	})
+}
+
+func (b *Bundle) ruleIndexEverything() {
+	f := b.Facts
+	if f == nil || !indexesEverything(f) {
+		return
+	}
+	sev := Medium
+	var avgBytes float64
+	if b.Skew != nil {
+		avgBytes = b.Skew.EstAvgDocBytes
+		if avgBytes > 2048 {
+			sev = High
+		}
+	}
+	detail := "The indexing policy includes every path (\"/*\") and excludes essentially " +
+		"nothing. Every write pays index-maintenance RU for every property on the " +
+		"document, whether or not it is ever queried, and every property adds to the " +
+		"index's own storage footprint."
+	if b.Candidates != nil {
+		distinct := len(b.Candidates.Candidates)
+		if b.Candidates.Current != nil {
+			distinct++
+		}
+		detail += fmt.Sprintf(" The vertex sample carried %d distinct properties across "+
+			"%d vertices; all of them are being indexed today.", distinct, b.Candidates.VertexSample)
+	}
+	b.add(Finding{
+		ID:       "index-everything",
+		Severity: sev,
+		Title:    "Indexing policy covers every path — write RU is paying for properties nobody queries",
+		Detail:   detail,
+		Action: "Replace the default with an include-list policy: the partition key, the " +
+			"Gremlin system paths, and only the properties the workload actually " +
+			"filters or projects on. docs/tuning/indexing-policy.recommended.json in " +
+			"this repo is a template for that shape; -index-policy-out writes one " +
+			"tailored to this run's measured workload straight to a file (the JSON " +
+			"bundle's indexAdvice.recommendedPolicy field carries the same document).",
+		Evidence: map[string]any{
+			"includedPaths": len(f.IndexedPaths),
+			"excludedPaths": len(f.ExcludedPaths),
+			"avgDocBytes":   avgBytes,
+		},
+	})
+}
+
+func (b *Bundle) ruleShadowProps() {
+	c := b.Candidates
+	if c == nil || len(c.ShadowProps) == 0 {
+		return
+	}
+	var totalOccurrences int
+	var top []string
+	for i, sp := range c.ShadowProps {
+		totalOccurrences += sp.Count
+		if i < 5 {
+			top = append(top, fmt.Sprintf("%s/%s (%d)", sp.Base, sp.Shadow, sp.Count))
+		}
+	}
+	b.add(Finding{
+		ID:       "shadow-props",
+		Severity: Medium,
+		Title: fmt.Sprintf("%d shadow lowercase properties found in the vertex sample",
+			len(c.ShadowProps)),
+		Detail: fmt.Sprintf("%d distinct base/shadow property pairs (for example %q and "+
+			"%q) were found together on sampled vertices — the signature of an "+
+			"application writing a case-folded duplicate at write time instead of "+
+			"folding case at query time. Top pairs by count: %s.",
+			len(c.ShadowProps), c.ShadowProps[0].Base, c.ShadowProps[0].Shadow,
+			strings.Join(top, ", ")),
+		Action: "Stop writing the *_lc duplicate: store the canonical value once and keep " +
+			"any display-cased form in a property excluded from the indexing policy. " +
+			"For data already carrying the duplicate, `migrate copy -drop-props-suffix " +
+			"_lc` removes it during the migration-time rewrite.",
+		Evidence: map[string]any{
+			"pairCount":        len(c.ShadowProps),
+			"totalOccurrences": totalOccurrences,
 		},
 	})
 }

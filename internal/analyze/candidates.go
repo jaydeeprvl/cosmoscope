@@ -27,6 +27,11 @@ type CandidateReport struct {
 	Current    *Candidate  `json:"current"`
 	Candidates []Candidate `json:"candidates"`
 
+	// ShadowProps are base/lowercase property pairs (e.g. "email" / "email_lc") found
+	// together on sampled vertices — the signature of an application writing a
+	// case-folded duplicate instead of relying on a query-time transform.
+	ShadowProps []ShadowProp `json:"shadowProps,omitempty"`
+
 	ScanChargeRU float64 `json:"scanChargeRu"`
 }
 
@@ -103,6 +108,9 @@ func Candidates(ctx context.Context, sq *cosmosql.Client, facts *cosmosql.Contai
 	// present[name] counts how many sampled vertices carry the property.
 	present := make(map[string]int)
 	multiValued := make(map[string]bool)
+	// shadowCounts[base] counts sampled vertices carrying both "base" and "base_lc" —
+	// see ShadowProps on CandidateReport.
+	shadowCounts := make(map[string]int)
 
 	pkProp := facts.PartitionKeyProperty
 	for _, row := range vres.Rows {
@@ -130,11 +138,28 @@ func Candidates(ctx context.Context, sq *cosmosql.Client, facts *cosmosql.Contai
 				present[pkProp]++
 			}
 		}
+		// Shadow-property detection piggybacks on this same pass, at near-zero extra
+		// cost, since vals is already built for every sampled vertex.
+		for _, base := range shadowBasesIn(vals) {
+			shadowCounts[base]++
+		}
 		props[doc.ID] = vals
 	}
 	rep.VertexSample = len(props)
 	if rep.VertexSample == 0 {
 		return nil, fmt.Errorf("vertex sample was empty; the container may hold no vertices")
+	}
+	if len(shadowCounts) > 0 {
+		rep.ShadowProps = make([]ShadowProp, 0, len(shadowCounts))
+		for base, n := range shadowCounts {
+			rep.ShadowProps = append(rep.ShadowProps, ShadowProp{Base: base, Shadow: base + "_lc", Count: n})
+		}
+		sort.Slice(rep.ShadowProps, func(i, j int) bool {
+			if rep.ShadowProps[i].Count != rep.ShadowProps[j].Count {
+				return rep.ShadowProps[i].Count > rep.ShadowProps[j].Count
+			}
+			return rep.ShadowProps[i].Base < rep.ShadowProps[j].Base
+		})
 	}
 
 	// Edges only need their endpoints, so project them and keep the scan cheap.
@@ -276,26 +301,31 @@ func scoreCandidate(
 	return c
 }
 
-// compositeValue resolves a candidate name, which is either a property name or two
-// names joined by '+' describing a derived concatenation.
-func compositeValue(name string, vals map[string]string) (string, bool) {
-	if vals == nil {
-		return "", false
-	}
-	if !strings.Contains(name, "+") {
-		v, ok := vals[name]
-		return v, ok
-	}
-	parts := strings.Split(name, "+")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		v, ok := vals[p]
-		if !ok {
-			return "", false
+// shadowBasesIn returns every property name in vals that also has a "*_lc" counterpart
+// present on the same vertex — e.g. "email" is returned if both "email" and "email_lc"
+// are set. Presence, not value equality, is the signal: the whole point of a shadow
+// property is that its value is a case-folded copy of the base's, so comparing values
+// would just be re-deriving what the naming convention already tells us.
+func shadowBasesIn(vals map[string]string) []string {
+	var bases []string
+	for name := range vals {
+		base, ok := strings.CutSuffix(name, "_lc")
+		if !ok || base == "" {
+			continue
 		}
-		out = append(out, v)
+		if _, ok := vals[base]; ok {
+			bases = append(bases, base)
+		}
 	}
-	return strings.Join(out, "|"), true
+	return bases
+}
+
+// compositeValue resolves a candidate name, which is either a property name or several
+// names joined by '+' describing a derived concatenation, by delegating to
+// graphmodel.CompositeKeyValue — the single shared implementation of the derived-key
+// contract (see that function's doc comment).
+func compositeValue(name string, vals map[string]string) (string, bool) {
+	return graphmodel.CompositeKeyValue(strings.Split(name, "+"), vals)
 }
 
 // candidateNames selects properties carried by enough of the sample to be worth scoring.

@@ -8,6 +8,9 @@
 //	cosmoscope profile -w workload.yaml    measure RU and fan-out per query
 //	cosmoscope candidates                  rank alternative partition keys
 //	cosmoscope analyze -w workload.yaml    all of the above, plus findings and projection
+//	cosmoscope migrate copy                copy a container into another, re-keying it
+//	cosmoscope migrate check               compare a source and copied destination for parity
+//	cosmoscope verify -before -after       offline diff of two captured analysis bundles
 package main
 
 import (
@@ -40,6 +43,8 @@ Commands:
   profile       Measure RU cost and partition fan-out for a workload
   candidates    Rank alternative partition keys against the current one
   analyze       Run everything and report findings with a migration projection
+  migrate       Copy a container into another, re-keying it (copy, check)
+  verify        Offline diff of two captured analysis bundles (before/after a migration)
 
 Connection (environment, or flags below):
   COSMOS_ACCOUNT   COSMOS_KEY   COSMOS_DATABASE   COSMOS_GRAPH
@@ -73,6 +78,10 @@ func main() {
 		err = runCandidates(ctx, args)
 	case "analyze", "analyse":
 		err = runAnalyze(ctx, args)
+	case "migrate":
+		err = runMigrate(ctx, args)
+	case "verify":
+		err = runVerify(ctx, args)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 		return
@@ -143,9 +152,35 @@ func (c *commonFlags) emit(b *analyze.Bundle) error {
 	return nil
 }
 
+// writeIndexPolicy writes b.IndexAdvice.Recommended verbatim to path (0644) when
+// requested and non-empty. It errors only on a write failure — an advice built without
+// a workload still gets written, since a system-paths-only policy is a legitimate
+// (if minimal) starting point; a stderr note explains why it's minimal rather than
+// silently doing less than the flag promised.
+func writeIndexPolicy(path string, b *analyze.Bundle) error {
+	if path == "" {
+		return nil
+	}
+	if b.IndexAdvice == nil || len(b.IndexAdvice.WorkloadProps) == 0 {
+		fmt.Fprintln(os.Stderr,
+			"note: no workload query properties available, so the recommended indexing policy "+
+				"covers only the partition key and Gremlin system paths (pass -w on analyze for a workload-aware policy)")
+	}
+	if b.IndexAdvice == nil || len(b.IndexAdvice.Recommended) == 0 {
+		fmt.Fprintln(os.Stderr, "note: no indexing advice available; -index-policy-out skipped")
+		return nil
+	}
+	if err := os.WriteFile(path, b.IndexAdvice.Recommended, 0o644); err != nil {
+		return fmt.Errorf("write index policy to %s: %w", path, err)
+	}
+	fmt.Fprintf(os.Stderr, "index policy written to %s\n", path)
+	return nil
+}
+
 func runDoctor(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	c := bindCommon(fs)
+	indexPolicyOut := fs.String("index-policy-out", "", "write the recommended indexing policy JSON to this path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -179,6 +214,13 @@ func runDoctor(ctx context.Context, args []string) error {
 	fmt.Printf("               ok — probe cost %.2f RU\n", resp.Charge.TotalRU)
 
 	b := &analyze.Bundle{Facts: facts, Pricing: analyze.DefaultPricing()}
+	// doctor doesn't run the full Analyze() pipeline — it only ever collected Facts —
+	// so build the facts-only indexing advice directly rather than restructuring it
+	// into a pipeline command just to feed -index-policy-out.
+	b.IndexAdvice = analyze.BuildIndexAdvice(facts, nil, nil)
+	if err := writeIndexPolicy(*indexPolicyOut, b); err != nil {
+		return err
+	}
 	return c.emit(b)
 }
 
@@ -336,6 +378,7 @@ func runAnalyze(ctx context.Context, args []string) error {
 	pricing := analyze.DefaultPricing()
 	fs.Float64Var(&pricing.USDPer100RUPerHour, "price-per-100ru-hour", pricing.USDPer100RUPerHour,
 		"USD per 100 RU/s per hour, for the cost projection")
+	indexPolicyOut := fs.String("index-policy-out", "", "write the recommended indexing policy JSON to this path")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -408,5 +451,8 @@ func runAnalyze(ctx context.Context, args []string) error {
 	}
 
 	b.Analyze()
+	if err := writeIndexPolicy(*indexPolicyOut, b); err != nil {
+		return err
+	}
 	return c.emit(b)
 }

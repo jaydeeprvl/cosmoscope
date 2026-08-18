@@ -2,4 +2,5 @@ bin/
 .env
 *.json
 !workloads/*.json
+!docs/tuning/*.json
 .DS_Store

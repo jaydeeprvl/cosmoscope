@@ -1,0 +1,81 @@
+# Production baseline workload — DSPM multi-tenant Gremlin graph, PK = "itemid".
+#
+# Placeholders: <vertexLabel>, <edgeLabel>, <propId>, <permissionSetId> etc. stand in for
+# real GUID-named labels/properties from this tenant's schema. Substitute the actual
+# values before running cosmoscope profile — do NOT run this file as-is.
+#
+# callsPerDay is a required placeholder (0) in every entry below. Fill it from Log
+# Analytics before using this workload to prioritize remediation:
+#
+#   CDBGremlinRequests
+#   | where TimeGenerated > ago(7d)
+#   | summarize count() by bin(TimeGenerated, 1d), OperationName
+#
+# Match OperationName / request text back to the query shapes here, divide by 7 for a
+# daily average, and replace the 0s. Without real call volumes, the RU-per-query numbers
+# from `cosmoscope profile` cannot be turned into a $/day estimate.
+#
+# cosmoscope appends .executionProfile() itself — do not add it here.
+
+name: production-baseline
+
+queries:
+  # Control shape: anchored point lookup on the partition key plus a property predicate.
+  # This is the shape every other query below should be compared against — fanout 1,
+  # single-digit-to-low RU. If this shape is NOT this cheap in `cosmoscope profile`
+  # output, the indexing policy or itemid composition is the first place to look.
+  - name: tenant-anchored-vertex-lookup
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<nodeId>').has('<vertexLabel>', '<propId>', '<propValue>')"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # One-hop out() traversal from an anchored vertex, using one of the two dominant
+  # cross-partition-heavy edge labels measured in prod (55,890 edges @ 93% cross-
+  # partition, or 51,958 edges @ 97% cross-partition). Because itemid is a pipe-composite
+  # of 1-4 GUID segments and edges routinely point at a target vertex under a *different*
+  # composite prefix, this single hop is expected to fan out across many physical
+  # partitions today — this is the query the edge-locality numbers predict the cost of.
+  - name: one-hop-cross-partition-edge
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<nodeId>').out('<edgeLabel93PctCross>').valueMap()"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # Supernode expansion: out() from a PermissionSet vertex. The largest measured
+  # PermissionSet vertex carries 30,574 edges; several others exceed 10k. Unbounded
+  # expansion here reads (and bills for) every edge document regardless of what the
+  # caller actually needed, and is a leading cost driver even when the anchor is correct.
+  - name: permissionset-supernode-expansion-unbounded
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<permissionSetNodeId>').hasLabel('<permissionSetLabel>').out('<grantsEdgeLabel>')"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # Same supernode expansion with .limit() applied before materializing results. Paired
+  # with the unbounded variant above so `cosmoscope profile` shows the RU delta side by
+  # side — this is the concrete evidence for recommending limit()/pagination on any
+  # traversal that can hit a PermissionSet-class vertex.
+  - name: permissionset-supernode-expansion-limited
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<permissionSetNodeId>').hasLabel('<permissionSetLabel>').out('<grantsEdgeLabel>').limit(100)"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # Cross-scan two-hop path: a finding/resource under one scan traced to a principal or
+  # grant registered under a different scan's composite prefix. This shape compounds the
+  # single-hop cross-partition cost measured above (64.1% of all edges cross-partition)
+  # and is representative of DSPM "who/what can reach this resource" queries.
+  - name: cross-scan-two-hop-path
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<nodeId>').out('<edgeLabelA>').out('<edgeLabelB>').dedup().limit(50)"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # Anchored existence/count check. Cheap in principle (should approach the control
+  # shape's cost) — included so profile output distinguishes "predicate checks are fine"
+  # from "every traversal is expensive," which changes where remediation effort goes.
+  - name: anchored-exists-check
+    gremlin: "g.V().has('itemid', '<tenantId>|<scanId>|<categoryId>|<nodeId>').hasLabel('<vertexLabel>').has('<propId>', '<propValue>').count()"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests
+
+  # Deliberately UNANCHORED scan: no itemid predicate, just a label + property filter.
+  # Included on purpose as a "cost of missing the PK predicate" measurement — Cosmos
+  # must fan this out to every physical partition (127 logical partitions currently,
+  # more as the container grows), and this shape should be actively hunted for and
+  # removed from request-path code, not just measured. If this appears in
+  # CDBGremlinRequests with nonzero callsPerDay, treat it as a P0 finding regardless of
+  # what else is in this workload.
+  - name: unanchored-property-scan
+    gremlin: "g.V().has('<vertexLabel>', '<propId>', '<propValue>')"
+    callsPerDay: 0  # FILL from Log Analytics CDBGremlinRequests

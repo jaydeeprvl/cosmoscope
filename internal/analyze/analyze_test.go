@@ -275,6 +275,102 @@ func TestNoProjectionWhenCandidateIsNotBetter(t *testing.T) {
 	}
 }
 
+// The index-everything rule is what points a reader at an oversized write bill, so it
+// has to fire on the Cosmos default policy and grade up when documents are large.
+func TestRuleIndexEverything(t *testing.T) {
+	b := &Bundle{
+		Pricing: DefaultPricing(),
+		Facts:   &cosmosql.ContainerFacts{IndexedPaths: []string{"/*"}},
+	}
+	b.Analyze()
+	f := findingByID(b.Findings, "index-everything")
+	if f == nil {
+		t.Fatal("index-everything finding did not fire for a /* policy")
+	}
+	if f.Severity != Medium {
+		t.Errorf("severity = %v, want MEDIUM without an oversized average document", f.Severity)
+	}
+
+	b2 := &Bundle{
+		Pricing: DefaultPricing(),
+		Facts:   &cosmosql.ContainerFacts{IndexedPaths: []string{"/*"}},
+		Skew:    &SkewReport{EstAvgDocBytes: 3000},
+	}
+	b2.Analyze()
+	f2 := findingByID(b2.Findings, "index-everything")
+	if f2 == nil {
+		t.Fatal("index-everything finding did not fire with skew data present")
+	}
+	if f2.Severity != High {
+		t.Errorf("severity = %v, want HIGH when avg doc size (3000) > 2048 bytes", f2.Severity)
+	}
+
+	b3 := &Bundle{
+		Pricing: DefaultPricing(),
+		Facts:   &cosmosql.ContainerFacts{IndexedPaths: []string{"/tenantId/?"}},
+	}
+	b3.Analyze()
+	if findingByID(b3.Findings, "index-everything") != nil {
+		t.Error("index-everything fired for an already-pruned indexing policy")
+	}
+
+	b4 := &Bundle{Pricing: DefaultPricing()}
+	b4.Analyze()
+	if findingByID(b4.Findings, "index-everything") != nil {
+		t.Error("index-everything fired with no container facts at all")
+	}
+}
+
+// Shadow properties are pure write-cost waste, so the rule must fire whenever
+// candidate sampling found any and stay silent otherwise.
+func TestRuleShadowProps(t *testing.T) {
+	b := &Bundle{
+		Pricing: DefaultPricing(),
+		Candidates: &CandidateReport{
+			Current:     &Candidate{Property: "id"},
+			ShadowProps: []ShadowProp{{Base: "email", Shadow: "email_lc", Count: 500}},
+		},
+	}
+	b.Analyze()
+	f := findingByID(b.Findings, "shadow-props")
+	if f == nil {
+		t.Fatal("shadow-props finding did not fire with shadow properties present")
+	}
+	if f.Severity != Medium {
+		t.Errorf("severity = %v, want MEDIUM", f.Severity)
+	}
+	if f.Evidence["pairCount"] != 1 {
+		t.Errorf("evidence pairCount = %v, want 1", f.Evidence["pairCount"])
+	}
+	if f.Evidence["totalOccurrences"] != 500 {
+		t.Errorf("evidence totalOccurrences = %v, want 500", f.Evidence["totalOccurrences"])
+	}
+
+	b2 := &Bundle{
+		Pricing:    DefaultPricing(),
+		Candidates: &CandidateReport{Current: &Candidate{Property: "id"}},
+	}
+	b2.Analyze()
+	if findingByID(b2.Findings, "shadow-props") != nil {
+		t.Error("shadow-props fired with no shadow properties detected")
+	}
+
+	b3 := &Bundle{Pricing: DefaultPricing()}
+	b3.Analyze()
+	if findingByID(b3.Findings, "shadow-props") != nil {
+		t.Error("shadow-props fired with no candidate report at all")
+	}
+}
+
+func findingByID(fs []Finding, id string) *Finding {
+	for i := range fs {
+		if fs[i].ID == id {
+			return &fs[i]
+		}
+	}
+	return nil
+}
+
 func TestQuantileOf(t *testing.T) {
 	v := []float64{5, 1, 4, 2, 3}
 	approx(t, "p50", quantileOf(v, 0.5), 3, 0.001)

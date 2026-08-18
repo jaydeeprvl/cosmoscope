@@ -1,0 +1,18 @@
+{
+  "indexingMode": "consistent",
+  "automatic": true,
+  "includedPaths": [
+    { "path": "/itemid/?" },
+    { "path": "/label/?" },
+    { "path": "/_isEdge/?" },
+    { "path": "/_sink/?" },
+    { "path": "/_vertexId/?" },
+    { "path": "/_sinkPartition/?" },
+    { "path": "/<queried-prop-guid-1>/?" },
+    { "path": "/<queried-prop-guid-2>/?" },
+    { "path": "/<queried-prop-guid-3>/?" }
+  ],
+  "excludedPaths": [
+    { "path": "/*" }
+  ]
+}

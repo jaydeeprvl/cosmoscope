@@ -41,6 +41,9 @@ func Text(w io.Writer, b *analyze.Bundle) {
 	if b.Candidates != nil {
 		candidates(w, b.Candidates)
 	}
+	if b.IndexAdvice != nil {
+		indexAdvice(w, b.IndexAdvice)
+	}
 	if len(b.Findings) > 0 {
 		findings(w, b.Findings)
 	}
@@ -94,7 +97,34 @@ func container(w io.Writer, f *cosmosql.ContainerFacts) {
 	if len(f.ExcludedPaths) > 0 {
 		fmt.Fprintf(t, "Excluded index paths\t%s\n", strings.Join(f.ExcludedPaths, ", "))
 	}
+	if f.IndexingMode != "" {
+		mode := f.IndexingMode
+		if f.IndexingAutomatic != nil && !*f.IndexingAutomatic {
+			mode += ", manual"
+		}
+		fmt.Fprintf(t, "Indexing mode\t%s\n", mode)
+	}
+	if n := len(f.CompositeIndexes); n > 0 {
+		fmt.Fprintf(t, "Composite indexes\t%d\n", n)
+	}
+	if indexesEverything(f) {
+		fmt.Fprintf(t, "\tindexing policy covers every path (/*); consider excluding large or unqueried properties to cut write RU\n")
+	}
 	t.Flush()
+}
+
+// indexesEverything reports whether the indexing policy is the Cosmos default: include
+// everything ("/*") with nothing, or almost nothing, carved out. That default is the
+// common source of avoidable write RU on write-heavy containers.
+func indexesEverything(f *cosmosql.ContainerFacts) bool {
+	includesAll := false
+	for _, p := range f.IndexedPaths {
+		if p == "/*" {
+			includesAll = true
+			break
+		}
+	}
+	return includesAll && len(f.ExcludedPaths) <= 1
 }
 
 func skew(w io.Writer, s *analyze.SkewReport) {
@@ -272,6 +302,43 @@ func row(t io.Writer, c analyze.Candidate, verdict string) {
 	fmt.Fprintf(t, "  %s\t%.3f\t%.1f%%\t%d\t%.1f%%\t%.1f%%\t%.2f\t%s\n",
 		truncate(name, 38), c.Score, c.EdgeLocality*100, c.Cardinality,
 		c.Coverage*100, c.Values.TopShare*100, c.Values.Evenness(), verdict)
+}
+
+func indexAdvice(w io.Writer, a *analyze.IndexAdvice) {
+	section(w, "Indexing policy advice")
+	t := tw(w)
+	fmt.Fprintf(t, "Mode\t%s\n", a.Mode)
+	t.Flush()
+	if a.IndexesEverything {
+		fmt.Fprintf(w, "⚠ Indexing policy covers every path (/*); write RU is paying for properties nobody queries.\n")
+	}
+
+	if len(a.ShadowProps) > 0 {
+		fmt.Fprintf(w, "\nShadow lowercase properties\n")
+		t = tw(w)
+		fmt.Fprintf(t, "  BASE\tSHADOW\tCOUNT\n")
+		shown := len(a.ShadowProps)
+		if shown > 10 {
+			shown = 10
+		}
+		for i := 0; i < shown; i++ {
+			sp := a.ShadowProps[i]
+			fmt.Fprintf(t, "  %s\t%s\t%d\n", sp.Base, sp.Shadow, sp.Count)
+		}
+		t.Flush()
+		if n := len(a.ShadowProps) - shown; n > 0 {
+			fmt.Fprintf(w, "  … and %d more\n", n)
+		}
+	}
+
+	if len(a.WorkloadProps) > 0 {
+		fmt.Fprintf(w, "\nProperties referenced by has()/values()/hasLabel() in the workload: %s\n",
+			strings.Join(a.WorkloadProps, ", "))
+	}
+
+	if len(a.Recommended) > 0 {
+		fmt.Fprintf(w, "\nA ready-to-apply recommended indexing policy is available in the JSON bundle under indexAdvice.recommendedPolicy.\n")
+	}
 }
 
 func findings(w io.Writer, fs []analyze.Finding) {
